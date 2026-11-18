@@ -179,7 +179,21 @@ def prepare_data(task_ids, tasks_source, workspaces_root):
             run(["cp", "-cR", str(found[0]), str(raw)], check=True)
         if not standard.exists():
             print(f"building {standard.name} with upstream filesys_utils.make_filesys ...", flush=True)
-            fsu.make_filesys(raw_work_dir=str(raw), standard_work_dir=str(standard), role=role, task_dir=str(tasks))
+            # make_filesys starts with shutil.copytree(raw, standard). On macOS do that one
+            # copy as an APFS clone (cp -c): same bytes, no extra disk (Researcher is 18 GB).
+            orig_copytree = shutil.copytree
+
+            def clone_copytree(src, dst, *args, **kwargs):
+                if sys.platform == "darwin" and not args and not kwargs:
+                    run(["cp", "-cR", str(src), str(dst)], check=True)
+                    return dst
+                return orig_copytree(src, dst, *args, **kwargs)
+
+            shutil.copytree = clone_copytree
+            try:
+                fsu.make_filesys(raw_work_dir=str(raw), standard_work_dir=str(standard), role=role, task_dir=str(tasks))
+            finally:
+                shutil.copytree = orig_copytree
     return metas
 
 
