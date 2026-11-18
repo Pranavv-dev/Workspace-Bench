@@ -220,7 +220,12 @@ def run(
     runtime_claude_config = _materialize_claude_config(sandbox_dir)
     if runtime_claude_config:
         env["WORKSPACE_BENCH_CLAUDE_CONFIG_DIR"] = runtime_claude_config
-    if isinstance(provider_type, str) and provider_type.strip().lower() == "anthropic":
+    if api_key == "__SUBSCRIPTION__":  # Harbor adapter: optional subscription auth, no API key
+        for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"):
+            env.pop(k, None)
+        if isinstance(model, str) and model.strip():
+            env["ANTHROPIC_MODEL"] = model.strip()
+    elif isinstance(provider_type, str) and provider_type.strip().lower() == "anthropic":
         if isinstance(api_key, str) and api_key.strip():
             env["ANTHROPIC_AUTH_TOKEN"] = api_key.strip()
             env["ANTHROPIC_API_KEY"] = api_key.strip()

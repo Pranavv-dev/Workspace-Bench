@@ -102,7 +102,11 @@ function matchesPattern(str, pattern) {
 
 function buildEnv(customProvider) {
   const env = { ...process.env };
-  if (customProvider) {
+  if (customProvider && customProvider.apiKey === '__SUBSCRIPTION__') {
+    // Harbor adapter: optional Claude subscription auth (CLAUDE_CODE_OAUTH_TOKEN); never set an API key.
+    delete env.ANTHROPIC_AUTH_TOKEN; delete env.ANTHROPIC_API_KEY; delete env.ANTHROPIC_BASE_URL;
+    env.ANTHROPIC_MODEL = customProvider.modelName;
+  } else if (customProvider) {
     env.ANTHROPIC_AUTH_TOKEN = customProvider.apiKey;
     env.ANTHROPIC_API_KEY = customProvider.apiKey;
     env.ANTHROPIC_BASE_URL = customProvider.baseUrl;
