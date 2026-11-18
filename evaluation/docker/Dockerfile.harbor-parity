@@ -16,16 +16,24 @@ FROM workspace-bench:local AS judge
 # task-template/environment/Dockerfile): upstream's evaluation code under
 # /opt/wsb/evaluation (here from this branch: 3fbd0f1 plus the two judge
 # patches), its Claude Agent SDK installed on Linux from upstream's lockfile,
-# and upstream's office skill pack both in /root/.claude/skills (where Harbor's
+# and upstream's office skills for Claude in /root/.claude/skills (where Harbor's
 # claude-code setup copies agent skills from) and in the judge's config dir.
 COPY evaluation/src /opt/wsb/evaluation/src
 COPY evaluation/baselines /opt/wsb/evaluation/baselines
 COPY evaluation/skills /opt/wsb/evaluation/skills
 COPY evaluation/package.json evaluation/package-lock.json /opt/wsb/evaluation/
 RUN npm ci --prefix /opt/wsb/evaluation --omit=dev
-RUN mkdir -p /root/.claude/skills /opt/wsb/judge-claude/skills \
-    && cp -r /opt/wsb/evaluation/skills/office/. /root/.claude/skills/ \
-    && cp -r /opt/wsb/evaluation/skills/office/. /opt/wsb/judge-claude/skills/
+# Skills split per tool exactly as upstream's image (and the adapter, harbor-adapters
+# 277947a) does: Claude gets docx, pdf, pptx, xlsx; Codex gets docx, pdfs, slides,
+# spreadsheets in ~/.agents/skills.
+RUN mkdir -p /root/.claude/skills /opt/wsb/judge-claude/skills /root/.agents/skills \
+    && for s in docx pdf pptx xlsx; do \
+         cp -r "/opt/wsb/evaluation/skills/office/$s" /root/.claude/skills/ \
+         && cp -r "/opt/wsb/evaluation/skills/office/$s" /opt/wsb/judge-claude/skills/; \
+       done \
+    && for s in docx pdfs slides spreadsheets; do \
+         cp -r "/opt/wsb/evaluation/skills/office/$s" /root/.agents/skills/; \
+       done
 COPY evaluation/scripts/harbor_parity/judge_case.py /opt/wsb/judge_case.py
 
 
