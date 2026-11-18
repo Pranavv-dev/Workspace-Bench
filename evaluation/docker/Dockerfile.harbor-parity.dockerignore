@@ -1,0 +1,9 @@
+*
+!evaluation/src
+!evaluation/baselines
+!evaluation/skills
+!evaluation/package.json
+!evaluation/package-lock.json
+!evaluation/scripts/harbor_parity/judge_case.py
+**/__pycache__
+**/node_modules

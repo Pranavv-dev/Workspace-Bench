@@ -1,0 +1,48 @@
+# Original side of the Harbor parity run, on top of upstream's own image.
+# Build from the repository root (upstream's Dockerfile is not changed):
+#   docker build -f evaluation/docker/Dockerfile.harbor-parity --target judge -t workspace-bench:harbor-parity-judge .
+#   docker build -f evaluation/docker/Dockerfile.harbor-parity --target agent -t workspace-bench:harbor-parity .
+# Dockerfile.harbor-parity.dockerignore limits the build context to the files
+# copied below.
+#
+# Two targets, mirroring how a Harbor trial uses the adapter's task image:
+#   judge: the task image as the separate verifier container gets it.
+#   agent: the same image plus what harbor==0.26.0's claude-code agent installs
+#          into the agent container when the trial starts.
+
+FROM workspace-bench:local AS judge
+
+# The judge as the adapter's task image has it (harbor-adapters @ 8e859c8,
+# task-template/environment/Dockerfile): upstream's evaluation code under
+# /opt/wsb/evaluation (here from this branch: 3fbd0f1 plus the two judge
+# patches), its Claude Agent SDK installed on Linux from upstream's lockfile,
+# and upstream's office skill pack both in /root/.claude/skills (where Harbor's
+# claude-code setup copies agent skills from) and in the judge's config dir.
+COPY evaluation/src /opt/wsb/evaluation/src
+COPY evaluation/baselines /opt/wsb/evaluation/baselines
+COPY evaluation/skills /opt/wsb/evaluation/skills
+COPY evaluation/package.json evaluation/package-lock.json /opt/wsb/evaluation/
+RUN npm ci --prefix /opt/wsb/evaluation --omit=dev
+RUN mkdir -p /root/.claude/skills /opt/wsb/judge-claude/skills \
+    && cp -r /opt/wsb/evaluation/skills/office/. /root/.claude/skills/ \
+    && cp -r /opt/wsb/evaluation/skills/office/. /opt/wsb/judge-claude/skills/
+COPY evaluation/scripts/harbor_parity/judge_case.py /opt/wsb/judge_case.py
+
+
+FROM judge AS agent
+
+# harbor 0.26.0 ClaudeCode.setup() and install(), recorded by
+# scripts/harbor_parity/test_identical_launch.py and run here byte for byte:
+# 0. BaseInstalledAgent.setup(), as root.
+RUN ["bash", "-c", "[ -d /installed-agent ] || mkdir -p /installed-agent"]
+# 1. ensure_system_dependencies(curl, bash, nodejs, npm, procps): on this image
+#    only procps (pgrep) is missing, so Harbor runs this as root.
+RUN ["bash", "-c", "(set -o pipefail) 2>/dev/null && set -o pipefail; apt-get update && apt-get install -y procps"]
+# 2. No apk here, so Harbor installs Claude Code 2.1.311 with the native
+#    bootstrap installer (npm is only used on Alpine), as the agent user (root).
+RUN ["bash", "-c", "(set -o pipefail) 2>/dev/null && set -o pipefail; set -euo pipefail; if command -v apk &> /dev/null; then  npm install -g @anthropic-ai/claude-code@2.1.311; else  curl -fsSL https://downloads.claude.ai/claude-code-releases/bootstrap.sh | bash -s -- 2.1.311; fi && echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.bashrc && export PATH=\"$HOME/.local/bin:$PATH\" && claude --version"]
+
+# Harbor's run command starts with export PATH="$HOME/.local/bin:$PATH", which
+# finds the binary at /root/.local/bin. Upstream's task container sets HOME to an
+# empty tmpfs (/tmp/home), so the install location goes on the image PATH.
+ENV PATH=/root/.local/bin:$PATH

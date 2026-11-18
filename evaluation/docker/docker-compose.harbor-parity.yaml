@@ -1,0 +1,11 @@
+# Harbor parity, original side (scripts/harbor_parity/run_parity_original.py).
+# Layered on docker-compose.yaml: upstream's per-task service, unchanged, but
+# running the agent image (Dockerfile.harbor-parity, target agent).
+services:
+  workspace-bench-task:
+    image: workspace-bench:harbor-parity
+    pull_policy: never
+    build:
+      context: ../..
+      dockerfile: evaluation/docker/Dockerfile.harbor-parity
+      target: agent
