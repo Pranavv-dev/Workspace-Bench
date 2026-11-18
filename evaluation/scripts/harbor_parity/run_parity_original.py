@@ -307,7 +307,9 @@ def phase_b(*, tid, case, child_env, secret_names, judge_model):
     out_dir.mkdir(exist_ok=True)
     name = f"wsb-parity-judge-{rib._safe_name(tid)}-{uuid.uuid4().hex[:8]}"
     cmd = ["docker", "run", "--rm", "--name", name, "--cpus", JUDGE_CPUS, "--memory", JUDGE_MEMORY,
-           "-e", f"JUDGE_MODEL={judge_model}", "-e", "JUDGE_MAX_RETRIES=3"]
+           "-e", f"JUDGE_MODEL={judge_model}", "-e", "JUDGE_MAX_RETRIES=3",
+           # same as the adapter's task.toml [verifier.env] (harbor-adapters d93501d)
+           "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"]
     for k in secret_names:
         cmd += ["-e", k]
     cmd += ["-v", f"{(EVAL / 'tasks' / tid).resolve()}:/tests/task:ro",
