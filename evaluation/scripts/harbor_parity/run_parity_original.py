@@ -1,0 +1,517 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml", "tqdm"]
+# ///
+"""Original side of the Harbor parity run: upstream's pipeline, agent launched as Harbor 0.26.0 launches it.
+
+Two phases per task, symmetric with a Harbor trial (agent container, then a
+separate verifier container):
+
+Phase A (agent): upstream's task_container_entry.py -> agent_runner.py in a
+  fresh ``workspace-bench-task`` container (upstream's hardened per-task
+  Compose service, ``docker compose run --rm``) on the agent image
+  (Dockerfile.harbor-parity, target agent). Agent: agents/harbor_claude_code.py.
+  eval_while_running is off. The task view, mounts and metadata restore are
+  upstream's run_isolated_benchmark.py helpers. The container gets ONLY the
+  agent credential (WSB_AGENT_KEY) and, with a parity key, the proxy URL
+  (WSB_PROXY_URL).
+Phase B (judge): judge_case.py in a fresh container from the judge image
+  (target judge): upstream's agent_as_a_judge.py --max-retries 3, judge.yaml as
+  the adapter's grade.py writes it. The container gets ONLY the judge
+  credential: CLAUDE_CODE_OAUTH_TOKEN (--judge subscription) or
+  ANTHROPIC_API_KEY + ANTHROPIC_BASE_URL (--judge paritykey).
+
+Credentials are read from files, held in this process, and handed to the
+docker CLI's environment; containers receive them with ``-e NAME`` (no value),
+so no key is on a command line, in a compose env_file/.env, or in any file.
+The run config holds only ${WSB_*} templates. Like the Harbor-side
+run_parity.py, this refuses to start if a credential variable is exported or a
+.env file Compose would load exists, and in parity-key mode it fails closed
+without a proxy URL. scan_secrets.py runs over every output at the end.
+
+Run config: language from the task (en), upstream's prompt head/tail (none
+for en, as build_run_config.py writes them), timeout 2000 s,
+task_target_output_dir model_output. Task data: the full English set at HF
+3491f9e (the adapter's source), staged as evaluation/tasks (dataset "full").
+
+Usage (from evaluation/):
+  uv run --script scripts/harbor_parity/run_parity_original.py --task en-388 --run-name parity-r1 \
+      --agent-key-file ~/.config/workspacebench/parity_key --proxy-url-file ~/.config/workspacebench/proxy_url \
+      --judge subscription --judge-token-file ~/.config/workspacebench/claude_oauth_token
+"""
+
+from __future__ import annotations
+
+import argparse
+import filecmp
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+EVAL = HERE.parents[1]
+REPO = EVAL.parent
+STUDY = Path.home() / "Studying/oss-contribs/_runs/workspacebench"
+SCANNER = STUDY / "parity" / "scan_secrets.py"
+COMPOSE = EVAL / "docker" / "docker-compose.yaml"
+COMPOSE_PARITY = EVAL / "docker" / "docker-compose.harbor-parity.yaml"
+AGENT_IMAGE = "workspace-bench:harbor-parity"
+JUDGE_IMAGE = "workspace-bench:harbor-parity-judge"
+AGENT_NAME = "harbor_claude_code"
+C_REPO = Path("/workspace/Workspace-Bench")
+C_EVAL = C_REPO / "evaluation"
+BLOCKED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
+           "CLAUDE_FORCE_OAUTH", "WSB_AGENT_KEY", "WSB_PROXY_URL", "WSB_JUDGE_TOKEN"]
+# Harbor verifier/environment resources from the adapter's task.toml.
+JUDGE_CPUS, JUDGE_MEMORY = "2", "8192m"
+# Files the judge image must hold exactly as this checkout has them.
+JUDGE_FILES = ["src/agent_as_a_judge.py", "src/agent_eval.py", "src/agents/claudecode.py",
+               "baselines/ClaudeCode.js", "package-lock.json", "scripts/harbor_parity/judge_case.py"]
+
+
+def die(msg):
+    sys.exit(f"run_parity_original: {msg}")
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+sys.path.insert(0, str(EVAL / "src"))
+rib = _load("run_isolated_benchmark", EVAL / "scripts" / "run_isolated_benchmark.py")  # upstream
+brc = _load("build_run_config", EVAL / "scripts" / "build_run_config.py")  # upstream
+dha = _load("download_hf_assets", EVAL / "scripts" / "download_hf_assets.py")  # upstream
+fsu = _load("filesys_utils", EVAL / "src" / "filesys_utils.py")  # upstream
+
+
+def read_secret(path, what):
+    p = Path(path).expanduser()
+    if not p.is_file():
+        die(f"{what} file not found: {p}")
+    v = p.read_text().strip()
+    if len(v) < 20:
+        die(f"{what} file looks empty")
+    return v
+
+
+def env_files():
+    cands = [EVAL / ".env", EVAL / "docker" / ".env", REPO / ".env", Path.cwd() / ".env", Path.cwd() / ".env.local"]
+    return sorted({str(p) for p in cands if p.exists()})
+
+
+def run(cmd, *, env=None, log=None, check=False, capture=False):
+    if log is not None:
+        with open(log, "ab") as f:
+            p = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT)
+    else:
+        p = subprocess.run(cmd, env=env, capture_output=capture, text=True)
+    if check and p.returncode != 0:
+        die(f"command failed ({p.returncode}): {' '.join(map(str, cmd[:6]))} ...")
+    return p
+
+
+def image_id(name):
+    p = subprocess.run(["docker", "image", "inspect", "--format={{.Id}}", name], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def check_judge_image():
+    """The judge image must carry this checkout's judge code (it is copied in at build time)."""
+    want = {f: hashlib.sha256((EVAL / f).read_bytes()).hexdigest() for f in JUDGE_FILES}
+    paths = [f"/opt/wsb/evaluation/{f}" if not f.endswith("judge_case.py") else "/opt/wsb/judge_case.py" for f in JUDGE_FILES]
+    out = run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sha256sum", JUDGE_IMAGE, *paths], capture=True)
+    got = {}
+    for line, f in zip(out.stdout.splitlines(), JUDGE_FILES):
+        got[f] = line.split()[0]
+    bad = [f for f in JUDGE_FILES if got.get(f) != want[f]]
+    if bad:
+        die(f"{JUDGE_IMAGE} is stale for {', '.join(bad)}; rebuild it (see Dockerfile.harbor-parity)")
+
+
+def task_id_of(name):
+    s = str(name).strip()
+    return s[3:] if s.startswith(("en-", "cn-")) else s
+
+
+def prepare_data(task_ids, tasks_source, workspaces_root):
+    """Stage upstream's expected layout: evaluation/tasks (full set) and evaluation/filesys/<role>_{raw,standard}."""
+    tasks = EVAL / "tasks"
+    if not tasks.exists():
+        if not Path(tasks_source).is_dir():
+            die(f"tasks source not found: {tasks_source}")
+        run(["cp", "-cR", str(Path(tasks_source)), str(tasks)], check=True)  # APFS clone of the full set
+    metas = {}
+    for tid in task_ids:
+        src, dst = Path(tasks_source) / tid, tasks / tid
+        if not (dst / "metadata.json").is_file():
+            die(f"task {tid} not in {tasks}")
+        cmp = filecmp.dircmp(src, dst)
+        if not filecmp.cmp(src / "metadata.json", dst / "metadata.json", shallow=False) or \
+                filecmp.dircmp(src / "data", dst / "data").diff_files or cmp.left_only or cmp.right_only:
+            die(f"evaluation/tasks/{tid} differs from {src}")
+        metas[tid] = json.loads((dst / "metadata.json").read_text())
+
+    filesys = EVAL / "filesys"
+    marker = filesys / dha.LANGUAGE_MARKER
+    if marker.exists() and marker.read_text().strip() != "en":
+        die(f"{filesys} holds {marker.read_text().strip()} workspaces; this runner is for en")
+    marker.write_text("en\n")
+    for tid, meta in metas.items():
+        role = meta.get("file_system")
+        prefix = brc.ROLE_DIRS[role]
+        raw, standard = filesys / f"{prefix}_raw", filesys / f"{prefix}_standard"
+        if not raw.exists():
+            names = dha.WORKSPACE_EXTRACTED_DIR_CANDIDATES[f"{prefix}_raw"]
+            found = [Path(workspaces_root) / n for n in names if (Path(workspaces_root) / n).is_dir()]
+            if not found:
+                die(f"no workspace for {prefix}_raw under {workspaces_root}")
+            run(["cp", "-cR", str(found[0]), str(raw)], check=True)
+        if not standard.exists():
+            print(f"building {standard.name} with upstream filesys_utils.make_filesys ...", flush=True)
+            fsu.make_filesys(raw_work_dir=str(raw), standard_work_dir=str(standard), role=role, task_dir=str(tasks))
+    return metas
+
+
+def run_config(*, run_name, model, timeout_sec, agent_auth, task_id, fs_map_rel):
+    """The fields scripts/build_run_config.py writes, for agent harbor_claude_code."""
+    api_provider = {
+        "provider_type": "anthropic",
+        "baseUrl": "${WSB_PROXY_URL}" if agent_auth == "paritykey" else "",
+        "model": model,
+        "apiKey": "${WSB_AGENT_KEY}",
+        "auth": "api_key" if agent_auth == "paritykey" else "oauth",
+    }
+    return {
+        "agent_name": AGENT_NAME,
+        "model_name": model,
+        "run_name": run_name,
+        "task_path": str(C_EVAL / "tasks"),
+        "output_dir": str(C_EVAL / "output"),
+        "fs_map_file": str(C_EVAL / fs_map_rel),
+        "prompt_language": "auto",
+        "prompt_head": None,
+        "prompt_tail": None,
+        "prompt_head_by_language": {"en": None, "cn": None},
+        "prompt_tail_by_language": {"en": None, "cn": None},
+        "timeout_sec": float(timeout_sec),
+        "task_target_output_dir": "model_output",
+        # One task per container. task_parallel=true selects agent_runner's
+        # per-case workdir copy (<case>/workdir); with false it would write into
+        # the shared filesys/<role>_workdir_* dir, which the task container
+        # mounts read-only.
+        "task_parallel": True,
+        "task_parallel_workers": 1,
+        "task_workdir_cleanup": "failed",
+        "task_isolation": "container",
+        "task_resources": dict(rib.DEFAULT_RESOURCES),
+        "eval_while_running": False,
+        "eval_yaml": "runs/judge.yaml",
+        "api_provider": api_provider,
+        "task_ids": [task_id],
+    }
+
+
+def compose_cmd(command, *, name, service_env, secret_names, volumes, quota):
+    """run_isolated_benchmark._compose_command plus the parity override and name-only -e for secrets."""
+    out = ["docker", "compose", "-f", str(COMPOSE), "-f", str(COMPOSE_PARITY)]
+    if quota:
+        out += ["-f", str(rib._storage_quota_override(COMPOSE))]
+    out += ["run", "--rm", "--no-deps", "--name", name]
+    for k, v in sorted(service_env.items()):
+        out += ["-e", f"{k}={v}"]
+    for k in secret_names:
+        out += ["-e", k]
+    for src, dst, mode in volumes:
+        out += ["-v", f"{Path(src).resolve()}:{dst}:{mode}"]
+    return out + ["workspace-bench-task", *command]
+
+
+def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, extra_volumes=(), extra_service_env=None):
+    """One task in a fresh upstream task container. Returns the container exit code."""
+    runs_root_name = f"{AGENT_NAME}--{cfg['model_name']}--{run_name}"
+    gen = EVAL / ".generated" / "harbor_parity" / run_name / tid
+    gen.mkdir(parents=True, exist_ok=True)
+    cfg_path = gen / "run_config.json"
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")  # ${WSB_*} templates only
+    # Each case gets its own empty run dir (inside the masked evaluation/output),
+    # so the agent cannot see earlier cases' results.
+    stage = EVAL / "output" / ".harbor-parity-stage" / run_name / tid
+    shutil.rmtree(stage, ignore_errors=True)
+    stage_runs_root = stage / runs_root_name
+    token = f"{rib._safe_name(tid)}-{uuid.uuid4().hex[:12]}"
+    view_root, evaluation_metadata = rib._prepare_agent_task_view(EVAL, dataset="full", task_id=tid, view_token=token)
+    hidden_root = EVAL / ".generated" / "agent_task_views" / "_hidden" / token
+    empty_root, hidden_output_root = rib._prepare_container_output_mounts(hidden_root=hidden_root, runs_root=stage_runs_root)
+    name = f"workspace-bench-task-{rib._safe_name(tid)}-{uuid.uuid4().hex[:8]}"
+    service_env = {"WORKSPACE_BENCH_TASK_CONTAINER_NAME": name, "WORKSPACE_BENCH_TASK_IMAGE_DIGEST": image_id(AGENT_IMAGE)}
+    service_env.update(extra_service_env or {})
+    # The Harbor task image has upstream's office skills at /root/.claude/skills,
+    # which Harbor's setup command copies from ~/.claude/skills. This service's
+    # HOME is an empty tmpfs (/tmp/home), so put the same skills there first.
+    entry = (
+        'mkdir -p "$HOME/.claude" && cp -r /root/.claude/skills "$HOME/.claude/skills" && '
+        f"exec python3 -u {C_EVAL}/src/task_container_entry.py --run-config {C_EVAL}/{cfg_path.relative_to(EVAL)} --task-id {tid}"
+    )
+    volumes = [
+        (view_root, C_EVAL / "tasks", "ro"),
+        (empty_root, C_EVAL / "tasks_lite", "ro"),
+        (empty_root, C_REPO / ".git", "ro"),
+        (hidden_output_root, C_EVAL / "output", "ro"),
+        (stage_runs_root, C_EVAL / "output" / runs_root_name, "rw"),
+        *extra_volumes,
+    ]
+    cmd = compose_cmd(["bash", "-c", entry], name=name, service_env=service_env, secret_names=secret_names, volumes=volumes, quota=quota)
+    log = gen / "phase_a.log"
+    log.unlink(missing_ok=True)
+    started = time.time()
+    try:
+        rc = run(cmd, env=child_env, log=log).returncode
+    finally:
+        rib._restore_evaluation_metadata(runs_root=stage_runs_root, task_id=tid, metadata=evaluation_metadata)
+        shutil.rmtree(view_root, ignore_errors=True)
+        shutil.rmtree(hidden_root, ignore_errors=True)
+    src_case = stage_runs_root / rib._safe_name(tid)
+    final_case.parent.mkdir(parents=True, exist_ok=True)
+    if src_case.exists():
+        shutil.move(str(src_case), str(final_case))
+        rep = stage_runs_root / "agent_runner_report.json"
+        if rep.exists():
+            shutil.move(str(rep), str(final_case / "agent_runner_report.json"))
+        shutil.copy(log, final_case / "phase_a.log")
+    shutil.rmtree(stage, ignore_errors=True)
+    print(f"[phase A] {tid}: container exit {rc} in {time.time() - started:.0f}s", flush=True)
+    return rc
+
+
+def phase_b(*, tid, case, child_env, secret_names, judge_model):
+    """Judge one case in a fresh container from the judge image. Returns the container exit code."""
+    verifier = case / "verifier"
+    if verifier.exists():
+        n = 1
+        while (case / f"verifier.prev{n}").exists():
+            n += 1
+        verifier.rename(case / f"verifier.prev{n}")
+    verifier.mkdir(parents=True)
+    out_dir = case / "output"
+    out_dir.mkdir(exist_ok=True)
+    name = f"wsb-parity-judge-{rib._safe_name(tid)}-{uuid.uuid4().hex[:8]}"
+    cmd = ["docker", "run", "--rm", "--name", name, "--cpus", JUDGE_CPUS, "--memory", JUDGE_MEMORY,
+           "-e", f"JUDGE_MODEL={judge_model}", "-e", "JUDGE_MAX_RETRIES=3"]
+    for k in secret_names:
+        cmd += ["-e", k]
+    cmd += ["-v", f"{(EVAL / 'tasks' / tid).resolve()}:/tests/task:ro",
+            "-v", f"{out_dir.resolve()}:/logs/wsb_collected/output:ro",
+            "-v", f"{(case / 'agent.json').resolve()}:/logs/wsb_collected/agent.json:ro",
+            "-v", f"{verifier.resolve()}:/logs/verifier:rw",
+            JUDGE_IMAGE, "python3", "-u", "/opt/wsb/judge_case.py"]
+    started = time.time()
+    rc = run(cmd, env=child_env, log=verifier / "phase_b.log").returncode
+    (verifier / "timing.json").write_text(json.dumps({"seconds": round(time.time() - started, 1), "exit": rc}) + "\n")
+    print(f"[phase B] {tid}: judge exit {rc} in {time.time() - started:.0f}s", flush=True)
+    return rc
+
+
+def scan_targets(runs_root, metas):
+    """Everything under the run, except unchanged copies of the standard workspace.
+
+    A failed case keeps <case>/workdir, a full copy of the persona workspace
+    (0.5-18 GB). Files whose size and mtime still match the standard workspace
+    are dataset content the agent did not touch, so only new or changed files
+    there are scanned."""
+    out = []
+    for entry in sorted(runs_root.iterdir()):
+        if not entry.is_dir() or not (entry / "agent.json").exists():
+            out.append(entry)
+            continue
+        meta = metas.get(entry.name) or {}
+        standard = EVAL / "filesys" / f"{brc.ROLE_DIRS.get(meta.get('file_system'), '?')}_standard"
+        for sub in sorted(entry.iterdir()):
+            if sub.name != "workdir":
+                out.append(sub)
+                continue
+            for dp, _, fs in os.walk(sub):
+                for f in fs:
+                    p = Path(dp) / f
+                    ref = standard / p.relative_to(sub)
+                    try:
+                        st, rs = p.stat(), ref.stat()
+                        if st.st_size == rs.st_size and int(st.st_mtime) == int(rs.st_mtime):
+                            continue
+                    except OSError:
+                        pass
+                    out.append(p)
+    return out
+
+
+def summarize(runs_root, task_ids):
+    rows = []
+    for tid in task_ids:
+        case = runs_root / rib._safe_name(tid)
+        agent = json.loads((case / "agent.json").read_text()) if (case / "agent.json").exists() else {}
+        rew = case / "verifier" / "reward.txt"
+        grading = json.loads((case / "verifier" / "grading.json").read_text()) if (case / "verifier" / "grading.json").exists() else {}
+        timing = json.loads((case / "verifier" / "timing.json").read_text()) if (case / "verifier" / "timing.json").exists() else {}
+        rows.append({
+            "task": tid, "agentStatus": agent.get("status"), "runnerStatus": agent.get("runnerStatus"),
+            "agentSeconds": round((agent.get("durationMs") or 0) / 1000, 1),
+            "reward": float(rew.read_text()) if rew.exists() else None,
+            "passed": grading.get("passed"), "total": grading.get("total"),
+            "judgeError": None if rew.exists() else "no verdict (infra error: rerun with --phase judge)",
+            "judgeSeconds": timing.get("seconds"),
+        })
+    (runs_root / "parity_summary.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+    for r in rows:
+        print(f"  {r['task']}: agent={r['agentStatus']}/{r['runnerStatus']} {r['agentSeconds']}s  "
+              f"reward={r['reward']} ({r['passed']}/{r['total']}) judge {r['judgeSeconds']}s {r['judgeError'] or ''}")
+    return rows
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--task", action="append", required=True, help="task id, e.g. 388 or en-388 (repeatable)")
+    ap.add_argument("--run-name", required=True)
+    ap.add_argument("--phase", default="all", choices=["all", "agent", "judge"],
+                    help="judge: (re)judge cases that have no reward yet")
+    ap.add_argument("--model", default="claude-haiku-4-5")
+    ap.add_argument("--timeout-sec", type=float, default=2000.0)
+    ap.add_argument("--agent-auth", default="paritykey", choices=["paritykey", "oauth"],
+                    help="oauth = CLAUDE_CODE_OAUTH_TOKEN for the agent, dev tests only")
+    ap.add_argument("--agent-key-file", help="parity key file (agent paritykey, judge paritykey)")
+    ap.add_argument("--proxy-url-file", help="file holding the parity proxy URL")
+    ap.add_argument("--agent-oauth-token-file", help="--agent-auth oauth: token file (dev only)")
+    ap.add_argument("--judge", required=True, choices=["subscription", "paritykey"])
+    ap.add_argument("--judge-token-file", help="--judge subscription: Claude plan token file")
+    ap.add_argument("--judge-model", default="claude-sonnet-5-5")
+    ap.add_argument("--tasks-source", default=str(STUDY / "full_en_root" / "tasks"),
+                    help="full English task set (HF Workspace-Bench @ 3491f9e, task_clean_en)")
+    ap.add_argument("--workspaces-root", default=str(STUDY / "workspaces" / "en"),
+                    help="unzipped filesys_en.zip persona folders")
+    ap.add_argument("--overwrite", action="store_true", help="replace existing case results (phase agent/all)")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    return execute(parse_args(argv))
+
+
+def execute(a, *, probe=None):
+    exported = [k for k in BLOCKED if os.environ.get(k)]
+    if exported:
+        die(f"unset these first, they would leak to the wrong side: {', '.join(exported)}")
+    found = env_files()
+    if found:
+        die(f"Compose would load these env files; remove them: {', '.join(found)}")
+
+    task_ids = [task_id_of(t) for t in a.task]
+    do_agent, do_judge = a.phase in ("all", "agent"), a.phase in ("all", "judge")
+    base_env = {k: v for k, v in os.environ.items() if k not in BLOCKED}
+    secrets, scan_files, proxy = {}, [], None
+    need_key = (do_agent and a.agent_auth == "paritykey") or (do_judge and a.judge == "paritykey")
+    if need_key:
+        if not (a.agent_key_file and a.proxy_url_file):
+            die("--agent-key-file and --proxy-url-file are required (fail closed: never fall back to api.anthropic.com)")
+        secrets["key"] = read_secret(a.agent_key_file, "parity key")
+        proxy = Path(a.proxy_url_file).expanduser().read_text().strip()
+        if not proxy.startswith("http"):
+            die("proxy URL file must hold an http(s) URL")
+        scan_files.append(a.agent_key_file)
+    if do_agent and a.agent_auth == "oauth":
+        if not a.agent_oauth_token_file:
+            die("--agent-auth oauth needs --agent-oauth-token-file")
+        print("WARNING: agent on an OAuth token (dev only; parity runs use the parity key)", flush=True)
+        secrets["agent_oauth"] = read_secret(a.agent_oauth_token_file, "agent OAuth token")
+        scan_files.append(a.agent_oauth_token_file)
+    if do_judge and a.judge == "subscription":
+        if not a.judge_token_file:
+            die("--judge subscription needs --judge-token-file")
+        secrets["judge_token"] = read_secret(a.judge_token_file, "judge token")
+        scan_files.append(a.judge_token_file)
+
+    for img in ([AGENT_IMAGE] if do_agent else []) + ([JUDGE_IMAGE] if do_judge else []):
+        if not image_id(img):
+            die(f"image {img} not found; build it (see evaluation/docker/Dockerfile.harbor-parity)")
+    if do_judge:
+        check_judge_image()
+
+    metas = prepare_data(task_ids, a.tasks_source, a.workspaces_root)
+    runs_root = EVAL / "output" / f"{AGENT_NAME}--{a.model}--{a.run_name}"
+    gen_root = EVAL / ".generated" / "harbor_parity" / a.run_name
+    gen_root.mkdir(parents=True, exist_ok=True)
+    fs_map_rel = Path(".generated") / "harbor_parity" / a.run_name / "fs_map.json"
+    (EVAL / fs_map_rel).write_text(json.dumps(brc._fs_map(EVAL, AGENT_NAME, a.model), ensure_ascii=False, indent=2) + "\n")
+
+    rcs = {}
+    if do_agent:
+        res = rib.DEFAULT_RESOURCES
+        agent_env = dict(base_env)
+        agent_env.update({
+            "WORKSPACE_BENCH_TASK_CPUS": str(res["cpus"]), "WORKSPACE_BENCH_TASK_MEMORY": f"{res['memory_mb']}m",
+            "WORKSPACE_BENCH_TASK_PIDS": str(res["pids"]), "WORKSPACE_BENCH_TASK_STORAGE": f"{res['storage_mb']}m",
+            "WORKSPACE_BENCH_TASK_STORAGE_MB": str(res["storage_mb"]), "WORKSPACE_BENCH_TASK_TMPFS": f"{res['storage_mb']}m",
+            "WORKSPACE_BENCH_TASK_STORAGE_QUOTA_MODE": "docker-layer",
+        })
+        quota = rib._storage_quota_available(compose_file=COMPOSE, cwd=EVAL, env=agent_env)
+        if not quota:
+            agent_env["WORKSPACE_BENCH_TASK_STORAGE_QUOTA_MODE"] = "case-directory-watchdog"
+        names = ["WSB_AGENT_KEY"]
+        if a.agent_auth == "paritykey":
+            agent_env["WSB_AGENT_KEY"], agent_env["WSB_PROXY_URL"] = secrets["key"], proxy
+            names.append("WSB_PROXY_URL")
+        else:
+            agent_env["WSB_AGENT_KEY"] = secrets["agent_oauth"]
+        for tid in task_ids:
+            case = runs_root / rib._safe_name(tid)
+            if case.exists():
+                if not a.overwrite:
+                    die(f"{case} exists; use a new --run-name or --overwrite")
+                shutil.rmtree(case)
+            cfg = run_config(run_name=a.run_name, model=a.model, timeout_sec=a.timeout_sec, agent_auth=a.agent_auth,
+                             task_id=tid, fs_map_rel=fs_map_rel)
+            kw = probe(tid) if probe else {}
+            rcs[tid] = phase_a(tid=tid, run_name=a.run_name, cfg=cfg, child_env=agent_env, secret_names=names,
+                               quota=quota, final_case=case, **kw)
+
+    if do_judge:
+        judge_env = dict(base_env)
+        if a.judge == "subscription":
+            judge_env["CLAUDE_CODE_OAUTH_TOKEN"] = secrets["judge_token"]
+            names = ["CLAUDE_CODE_OAUTH_TOKEN"]
+        else:
+            judge_env["ANTHROPIC_API_KEY"], judge_env["ANTHROPIC_BASE_URL"] = secrets["key"], proxy
+            names = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]
+        for tid in task_ids:
+            case = runs_root / rib._safe_name(tid)
+            if not (case / "agent.json").exists():
+                print(f"[phase B] {tid}: no Phase A result, skipped", flush=True)
+                continue
+            if a.phase == "judge" and (case / "verifier" / "reward.txt").exists():
+                continue
+            phase_b(tid=tid, case=case, child_env=judge_env, secret_names=names, judge_model=a.judge_model)
+
+    rows = summarize(runs_root, task_ids) if runs_root.exists() else []
+    targets = scan_targets(runs_root, metas) if runs_root.exists() else []
+    scan = [sys.executable, "-I", str(SCANNER), *map(str, targets), str(gen_root)]
+    for s in scan_files:
+        scan += ["--secret-file", str(Path(s).expanduser())]
+    if proxy:
+        scan += ["--url", proxy]
+    src = subprocess.run(scan).returncode
+    bad_agent = [t for t, rc in rcs.items() if rc != 0]
+    if bad_agent:
+        print(f"Phase A container errors: {', '.join(bad_agent)}")
+    return 1 if src else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
