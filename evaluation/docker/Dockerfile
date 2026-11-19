@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV WORKSPACE_BENCH_ROOT=/workspace/Workspace-Bench
@@ -47,7 +47,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --no-cache-dir --break-system-packages \
+# Harbor parity: same pinned versions as the adapter's image (pip-constraints.harbor-parity.txt).
+COPY evaluation/docker/pip-constraints.harbor-parity.txt /tmp/pip-constraints.txt
+RUN python3 -m pip install --no-cache-dir --break-system-packages -c /tmp/pip-constraints.txt \
     defusedxml \
     lxml \
     markitdown[pptx] \
@@ -75,7 +77,8 @@ RUN npm install -g openclaw @openai/codex@0.130.0
 ENV WORKSPACE_BENCH_DSH_SKILLS_DIR=/opt/workspace-bench/agent-homes/dsh/.dsh/skills
 
 COPY evaluation/docker/office-runtime.package.json /opt/workspace-bench/office-runtime/package.json
-RUN npm install --prefix "$WORKSPACE_BENCH_OFFICE_RUNTIME" --omit=dev
+COPY evaluation/docker/office-runtime.package-lock.json /opt/workspace-bench/office-runtime/package-lock.json
+RUN npm ci --prefix "$WORKSPACE_BENCH_OFFICE_RUNTIME" --omit=dev
 
 # Each harness receives the same maintained skill pack in its native discovery
 # location.  The task service changes HOME to a disposable tmpfs directory, so
