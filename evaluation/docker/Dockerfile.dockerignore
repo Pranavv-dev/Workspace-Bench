@@ -1,0 +1,10 @@
+# Build context for evaluation/docker/Dockerfile (Harbor parity fork): only what the
+# Dockerfile copies. Without this the context is the whole repository, including
+# evaluation/filesys (the persona workspaces, ~37 GB on this machine).
+*
+!evaluation/docker/pip-constraints.harbor-parity.txt
+!evaluation/docker/office-runtime.package.json
+!evaluation/docker/office-runtime.package-lock.json
+!evaluation/skills/office
+**/__pycache__
+**/node_modules
