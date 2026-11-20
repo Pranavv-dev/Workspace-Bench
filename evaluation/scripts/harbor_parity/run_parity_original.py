@@ -140,8 +140,10 @@ def check_judge_image():
 
 
 def task_id_of(name):
+    """en-004 / 004 / 4 -> "4": upstream's task folders have no leading zeros."""
     s = str(name).strip()
-    return s[3:] if s.startswith(("en-", "cn-")) else s
+    s = s[3:] if s.startswith(("en-", "cn-")) else s
+    return str(int(s)) if s.isdigit() else s
 
 
 def prepare_data(task_ids, tasks_source, workspaces_root):
