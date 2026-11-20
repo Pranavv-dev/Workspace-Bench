@@ -296,7 +296,7 @@ def ensure_standard_volume(metas):
                        f"&& echo {iid} > /v/.stamp-{prefix} && echo en > /v/{dha.LANGUAGE_MARKER}", image=img)
         if r.returncode != 0:
             die(f"copy of {persona} workspace failed: {r.stderr[-500:]}")
-        count = "find {d} -type f -print | wc -l; find {d} -type f -printf '%s\\n' | awk '{{s+=$1}} END {{print s}}'"
+        count = "find {d} -type f -print | wc -l; find {d} -type f -printf '%s\\n' | awk '{{s+=$1}} END {{printf \"%.0f\\n\", s}}'"
         a = run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "bash", img, "-c",
                  count.format(d="/app -path /app/model_output -prune -o")], capture=True).stdout.split()
         b = _in_volume(count.format(d=dst)).stdout.split()
