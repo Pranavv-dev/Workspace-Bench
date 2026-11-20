@@ -172,6 +172,9 @@ def prepare_data(task_ids, tasks_source, workspaces_root):
             die(f"evaluation/tasks/{tid} differs from {src}")
         metas[tid] = json.loads((dst / "metadata.json").read_text())
 
+    # The task containers read the workspaces from the Linux volume STD_VOLUME (ensure_standard_volume),
+    # mounted over evaluation/filesys; host copies under evaluation/filesys are no longer staged.
+    return metas
     filesys = EVAL / "filesys"
     marker = filesys / dha.LANGUAGE_MARKER
     if marker.exists() and marker.read_text().strip() != "en":
