@@ -66,6 +66,14 @@ COMPOSE_PARITY = EVAL / "docker" / "docker-compose.harbor-parity.yaml"
 AGENT_IMAGE = "workspace-bench:harbor-parity"
 JUDGE_IMAGE = "workspace-bench:harbor-parity-judge"
 AGENT_NAME = "harbor_claude_code"
+# Workspaces on a Linux filesystem (user decision 2026-11-20): macOS folders list files in a
+# different order and are case-insensitive, so the same `find | head` showed an agent different
+# files than on Harbor. Each persona's standard workspace is copied once from its Harbor task
+# image (/app, unpacked from the same zip) into this Docker volume; each case writes into its
+# own volume, where upstream's `cp -a --reflink=auto` makes the workdir as an instant copy.
+STD_VOLUME = "wsb-orig-standard"
+PERSONA_SLUG = {"Researcher": "research", "Backend Developer": "backenddeveloper", "Logistics Manager": "logisticsmanager",
+                "Operations Manager": "operationsmanager", "Product Manager": "productmanager"}
 C_REPO = Path("/workspace/Workspace-Bench")
 C_EVAL = C_REPO / "evaluation"
 BLOCKED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
@@ -249,8 +257,49 @@ def compose_cmd(command, *, name, service_env, secret_names, volumes, quota):
     for k in secret_names:
         out += ["-e", k]
     for src, dst, mode in volumes:
-        out += ["-v", f"{Path(src).resolve()}:{dst}:{mode}"]
+        src = str(src)
+        out += ["-v", f"{src[len('volume:'):] if src.startswith('volume:') else Path(src).resolve()}:{dst}:{mode}"]
     return out + ["workspace-bench-task", *command]
+
+
+def _harbor_image(persona):
+    slug = PERSONA_SLUG[persona]
+    tags = [t for t in run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"], capture=True).stdout.split()
+            if t.startswith(f"wsb-env:en-{slug}-")]
+    if len(tags) != 1:
+        die(f"need exactly one Harbor image wsb-env:en-{slug}-*, found {tags}")
+    return tags[0]
+
+
+def _in_volume(cmd, *, image=AGENT_IMAGE, extra=()):
+    return run(["docker", "run", "--rm", "--network", "none", "-v", f"{STD_VOLUME}:/v", *extra, "--entrypoint", "bash", image, "-c", cmd],
+               capture=True)
+
+
+def ensure_standard_volume(metas):
+    """Copy each needed persona workspace from its Harbor image into STD_VOLUME (once per image)."""
+    run(["docker", "volume", "create", STD_VOLUME], capture=True)
+    needed = {}
+    for meta in metas.values():
+        needed[brc.ROLE_DIRS[meta["file_system"]]] = meta["persona"]
+    for prefix, persona in sorted(needed.items()):
+        img = _harbor_image(persona)
+        iid = image_id(img)
+        if _in_volume(f"cat /v/.stamp-{prefix} 2>/dev/null").stdout.strip() == iid:
+            continue
+        dst = f"/v/{prefix}_standard"
+        print(f"copying {persona} workspace from {img} into volume {STD_VOLUME} ...", flush=True)
+        r = _in_volume(f"rm -rf {dst} {dst}.tmp && cp -a /app/. {dst}.tmp && rm -rf {dst}.tmp/model_output && mv {dst}.tmp {dst} "
+                       f"&& echo {iid} > /v/.stamp-{prefix} && echo en > /v/{dha.LANGUAGE_MARKER}", image=img)
+        if r.returncode != 0:
+            die(f"copy of {persona} workspace failed: {r.stderr[-500:]}")
+        count = "find {d} -type f -print | wc -l; find {d} -type f -printf '%s\\n' | awk '{{s+=$1}} END {{print s}}'"
+        a = run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "bash", img, "-c",
+                 count.format(d="/app -path /app/model_output -prune -o")], capture=True).stdout.split()
+        b = _in_volume(count.format(d=dst)).stdout.split()
+        if a != b:
+            die(f"{persona} workspace copy differs from the image (files, bytes): image {a}, volume {b}")
+        print(f"  {persona}: {b[0]} files, {int(b[1]) / 1e9:.2f} GB, same as the image", flush=True)
 
 
 def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, extra_volumes=(), extra_service_env=None):
@@ -279,12 +328,15 @@ def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, e
         'mkdir -p "$HOME/.claude" && cp -r /root/.claude/skills "$HOME/.claude/skills" && '
         f"exec python3 -u {C_EVAL}/src/task_container_entry.py --run-config {C_EVAL}/{cfg_path.relative_to(EVAL)} --task-id {tid}"
     )
+    case_volume = f"wsb-orig-run-{uuid.uuid4().hex[:12]}"
+    run(["docker", "volume", "create", case_volume], capture=True)
     volumes = [
         (view_root, C_EVAL / "tasks", "ro"),
         (empty_root, C_EVAL / "tasks_lite", "ro"),
         (empty_root, C_REPO / ".git", "ro"),
         (hidden_output_root, C_EVAL / "output", "ro"),
-        (stage_runs_root, C_EVAL / "output" / runs_root_name, "rw"),
+        (f"volume:{case_volume}", C_EVAL / "output" / runs_root_name, "rw"),
+        (f"volume:{STD_VOLUME}", C_EVAL / "filesys", "ro"),
         *extra_volumes,
     ]
     cmd = compose_cmd(["bash", "-c", entry], name=name, service_env=service_env, secret_names=secret_names, volumes=volumes, quota=quota)
@@ -292,7 +344,17 @@ def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, e
     log.unlink(missing_ok=True)
     started = time.time()
     try:
-        rc = run(cmd, env=child_env, log=log).returncode
+        try:
+            rc = run(cmd, env=child_env, log=log).returncode
+        finally:
+            # Results back to the host stage dir (not the workdir), then drop the case volume.
+            stage_runs_root.mkdir(parents=True, exist_ok=True)
+            cp = run(["docker", "run", "--rm", "--network", "none", "-v", f"{case_volume}:/v:ro", "-v", f"{stage_runs_root.resolve()}:/h",
+                      "--entrypoint", "bash", AGENT_IMAGE, "-c", "cd /v && tar --exclude='./*/workdir' -cf - . | tar -xf - -C /h"], capture=True)
+            if cp.returncode != 0:
+                print(f"[phase A] {tid}: copying results out of {case_volume} failed: {cp.stderr[-300:]}", flush=True)
+            else:
+                run(["docker", "volume", "rm", "-f", case_volume], capture=True)
     finally:
         rib._restore_evaluation_metadata(runs_root=stage_runs_root, task_id=tid, metadata=evaluation_metadata)
         shutil.rmtree(view_root, ignore_errors=True)
@@ -463,6 +525,8 @@ def execute(a, *, probe=None):
         check_judge_image()
 
     metas = prepare_data(task_ids, a.tasks_source, a.workspaces_root)
+    if do_agent:
+        ensure_standard_volume(metas)
     runs_root = EVAL / "output" / f"{AGENT_NAME}--{a.model}--{a.run_name}"
     gen_root = EVAL / ".generated" / "harbor_parity" / a.run_name
     gen_root.mkdir(parents=True, exist_ok=True)
