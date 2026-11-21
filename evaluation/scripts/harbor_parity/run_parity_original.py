@@ -87,6 +87,15 @@ C_EVAL = C_REPO / "evaluation"
 # to /logs/agent. Upstream's sandbox (read-only root, tmpfs HOME, no capabilities, PID limit) is unchanged.
 APP = "/app"
 AGENT_LOGS_DIR = "/logs/agent"
+# Diagnostic only (user OK 2026-11-21, after run f1 stayed below Harbor's range): --agent-env harbor-image
+# runs Phase A the way the GDP.pdf parity fork ran its original side, in the Harbor task's own prebuilt
+# image, started, sized and installed as a Harbor 0.26.0 trial and nothing else, to test whether
+# upstream's sandbox (the default here) explains the remaining gap. Upstream's code and this run's files
+# are mounted under H_EVAL, outside /app.
+H_EVAL = Path("/opt/wsb-original/evaluation")
+H_GEN_REL = Path(".generated") / "run"
+HARBOR_DATASET = STUDY / "datasets" / "run_parity50"
+DOCKERFILE_PARITY = EVAL / "docker" / "Dockerfile.harbor-parity"
 BLOCKED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
            "CLAUDE_FORCE_OAUTH", "WSB_AGENT_KEY", "WSB_PROXY_URL", "WSB_JUDGE_TOKEN"]
 # Harbor verifier/environment resources from the adapter's task.toml.
@@ -221,7 +230,7 @@ def prepare_data(task_ids, tasks_source, workspaces_root):
     return metas
 
 
-def run_config(*, run_name, model, timeout_sec, agent_auth, task_id, fs_map_rel):
+def run_config(*, run_name, model, timeout_sec, agent_auth, task_id, fs_map_rel, eval_root=C_EVAL):
     """The fields scripts/build_run_config.py writes, for agent harbor_claude_code."""
     api_provider = {
         "provider_type": "anthropic",
@@ -234,9 +243,9 @@ def run_config(*, run_name, model, timeout_sec, agent_auth, task_id, fs_map_rel)
         "agent_name": AGENT_NAME,
         "model_name": model,
         "run_name": run_name,
-        "task_path": str(C_EVAL / "tasks"),
-        "output_dir": str(C_EVAL / "output"),
-        "fs_map_file": str(C_EVAL / fs_map_rel),
+        "task_path": str(eval_root / "tasks"),
+        "output_dir": str(eval_root / "output"),
+        "fs_map_file": str(eval_root / fs_map_rel),
         "prompt_language": "auto",
         "prompt_head": None,
         "prompt_tail": None,
@@ -410,6 +419,114 @@ def phase_a(*, tid, run_name, cfg, meta, child_env, secret_names, quota, final_c
     return rc
 
 
+def harbor_task_settings(tid, dataset):
+    """The Harbor task's [environment]: prebuilt image, cpus, memory_mb (adapter task.toml)."""
+    import tomllib
+    p = Path(dataset) / f"en-{int(tid):03d}" / "task.toml"
+    if not p.is_file():
+        die(f"Harbor task not found: {p} (generate the parity split first)")
+    env = tomllib.loads(p.read_text()).get("environment") or {}
+    image = env.get("docker_image")
+    if not image or not image_id(image):
+        die(f"Harbor task image {image!r} for en-{int(tid):03d} not found; build it with parity/prebuild.py")
+    return image, env.get("cpus", 2), int(env.get("memory_mb", 8192))
+
+
+def harbor_install_steps():
+    """Harbor 0.26.0's agent install for this image, as (command, exec env) pairs.
+
+    Taken from the RUN lines of Dockerfile.harbor-parity's agent stage, which
+    test_identical_launch.py checks against Harbor's own setup()/install()
+    byte for byte: mkdir /installed-agent, apt-get install procps (with
+    DEBIAN_FRONTEND=noninteractive), the Claude Code 2.1.311 bootstrap install."""
+    stage = DOCKERFILE_PARITY.read_text().split("FROM judge AS agent", 1)[1]
+    cmds = [json.loads(line[len("RUN "):])[2] for line in stage.splitlines() if line.startswith('RUN ["bash", "-c", ')]
+    if len(cmds) != 3 or "2.1.311" not in cmds[2]:
+        die(f"expected 3 install RUN lines in {DOCKERFILE_PARITY} (agent stage), found {len(cmds)}")
+    return [(cmds[0], {}), (cmds[1], {"DEBIAN_FRONTEND": "noninteractive"}), (cmds[2], {})]
+
+
+def phase_a_harbor(*, tid, run_name, cfg, child_env, secret_names, final_case, harbor_dataset, fs_map_src):
+    """Diagnostic Phase A in the Harbor task's own image, the way the GDP.pdf parity fork ran its original side.
+
+    Like a Harbor trial: the prebuilt task image started with `sh -c "sleep infinity"` and the task.toml
+    CPU and memory limits, nothing else (writable root, Docker's default capabilities, no PID limit,
+    HOME=/root); Harbor's Claude Code install run with docker exec; the agent in the image's own /app with
+    its logs at /logs/agent. Upstream's part, unchanged: run_isolated_benchmark's task view,
+    task_container_entry.py -> agent_runner.py in its non-parallel mode with work_dir /app (cleans
+    model_output, snapshots /app, builds the prompt, runs the agent, collects outputs including misplaced
+    ones), and the Phase B judge. Returns the exit code of the runner exec (or of the first failing step)."""
+    image, cpus, memory_mb = harbor_task_settings(tid, harbor_dataset)
+    runs_root_name = f"{AGENT_NAME}--{cfg['model_name']}--{run_name}"
+    gen = EVAL / ".generated" / "harbor_parity" / run_name / tid
+    shutil.rmtree(gen, ignore_errors=True)
+    gen.mkdir(parents=True)
+    (gen / "run_config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")  # ${WSB_*} templates only
+    shutil.copy(fs_map_src, gen / "fs_map.json")  # work_dir /app for every role, rollback a no-op (see main)
+    token = f"{rib._safe_name(tid)}-{uuid.uuid4().hex[:12]}"
+    view_root, evaluation_metadata = rib._prepare_agent_task_view(EVAL, dataset="full", task_id=tid, view_token=token)
+    stage = EVAL / "output" / ".harbor-parity-stage" / run_name / tid
+    shutil.rmtree(stage, ignore_errors=True)
+    stage_runs_root = stage / runs_root_name
+    stage_runs_root.mkdir(parents=True)
+    name = f"wsb-orig-{rib._safe_name(tid)}-{uuid.uuid4().hex[:8]}"
+    case_volume = f"wsb-orig-run-{uuid.uuid4().hex[:12]}"
+    run(["docker", "volume", "create", case_volume], capture=True)
+    log = gen / "phase_a.log"
+    log.write_text(f"harbor-image: {image} cpus={cpus} memory={memory_mb}m\n")
+    started, rc = time.time(), 1
+    try:
+        start = ["docker", "run", "-d", "--name", name, "--cpus", str(cpus), "--memory", f"{memory_mb}m",
+                 "-v", f"{(EVAL / 'src').resolve()}:{H_EVAL}/src:ro",
+                 "-v", f"{view_root.resolve()}:{H_EVAL}/tasks:ro",
+                 "-v", f"{gen.resolve()}:{H_EVAL / H_GEN_REL}:ro",
+                 "-v", f"{case_volume}:{H_EVAL}/output/{runs_root_name}:rw",
+                 image, "sh", "-c", "sleep infinity"]
+        rc = run(start, env=child_env, log=log).returncode
+        if rc == 0:
+            for cmd, extra in harbor_install_steps():
+                env_args = [x for k, v in extra.items() for x in ("-e", f"{k}={v}")]
+                for attempt in range(3):  # the steps download (apt, downloads.claude.ai); retry network blips
+                    rc = run(["docker", "exec", *env_args, name, "bash", "-c", cmd], env=child_env, log=log).returncode
+                    if rc == 0:
+                        break
+                    print(f"[phase A] {tid}: Harbor install step failed ({rc}, attempt {attempt + 1}/3): {cmd[:60]}", flush=True)
+                    time.sleep(10 * (attempt + 1))
+                if rc != 0:
+                    break
+        if rc == 0:
+            env_args = ["-e", f"WSB_AGENT_LOGS_DIR={AGENT_LOGS_DIR}",
+                        "-e", f"WORKSPACE_BENCH_TASK_CONTAINER_NAME={name}",
+                        "-e", f"WORKSPACE_BENCH_TASK_IMAGE_DIGEST={image_id(image)}",
+                        "-e", f"WORKSPACE_BENCH_TASK_CPUS={cpus}", "-e", f"WORKSPACE_BENCH_TASK_MEMORY_MB={memory_mb}",
+                        "-e", "WORKSPACE_BENCH_TASK_STORAGE_QUOTA_MODE=case-directory-watchdog"]
+            env_args += [x for k in secret_names for x in ("-e", k)]  # names only; values from child_env
+            rc = run(["docker", "exec", *env_args, name, "python3", "-u", f"{H_EVAL}/src/task_container_entry.py",
+                      "--run-config", f"{H_EVAL / H_GEN_REL}/run_config.json", "--task-id", tid],
+                     env=child_env, log=log).returncode
+    finally:
+        run(["docker", "rm", "-f", name], capture=True)
+        cp = run(["docker", "run", "--rm", "--network", "none", "-v", f"{case_volume}:/v:ro", "-v", f"{stage_runs_root.resolve()}:/h",
+                  "--entrypoint", "bash", AGENT_IMAGE, "-c", "cd /v && tar -cf - . | tar -xf - -C /h"], capture=True)
+        if cp.returncode != 0:
+            print(f"[phase A] {tid}: copying results out of {case_volume} failed: {cp.stderr[-300:]}", flush=True)
+        else:
+            run(["docker", "volume", "rm", "-f", case_volume], capture=True)
+        rib._restore_evaluation_metadata(runs_root=stage_runs_root, task_id=tid, metadata=evaluation_metadata)
+        shutil.rmtree(view_root, ignore_errors=True)
+    src_case = stage_runs_root / rib._safe_name(tid)
+    final_case.parent.mkdir(parents=True, exist_ok=True)
+    if src_case.exists():
+        shutil.move(str(src_case), str(final_case))
+        rep = stage_runs_root / "agent_runner_report.json"
+        if rep.exists():
+            shutil.move(str(rep), str(final_case / "agent_runner_report.json"))
+        shutil.copy(log, final_case / "phase_a.log")
+    shutil.rmtree(stage, ignore_errors=True)
+    print(f"[phase A] {tid}: harbor-image exit {rc} in {time.time() - started:.0f}s", flush=True)
+    return rc
+
+
 def phase_b(*, tid, case, child_env, secret_names, judge_model):
     """Judge one case in a fresh container from the judge image. Returns the container exit code."""
     verifier = case / "verifier"
@@ -516,6 +633,11 @@ def parse_args(argv=None):
     ap.add_argument("--workspaces-root", default=str(STUDY / "workspaces" / "en"),
                     help="unzipped filesys_en.zip persona folders")
     ap.add_argument("--overwrite", action="store_true", help="replace existing case results (phase agent/all)")
+    ap.add_argument("--agent-env", default="upstream-sandbox", choices=["upstream-sandbox", "harbor-image"],
+                    help="upstream-sandbox (default): upstream's hardened task container. harbor-image: DIAGNOSTIC, "
+                         "the agent in the Harbor task image as a Harbor trial runs it (the GDP.pdf fork's way)")
+    ap.add_argument("--harbor-dataset", default=str(HARBOR_DATASET),
+                    help="generated Harbor parity tasks (task.toml docker_image/cpus/memory_mb), harbor-image mode")
     return ap.parse_args(argv)
 
 
@@ -563,7 +685,7 @@ def execute(a, *, probe=None):
         check_judge_image()
 
     metas = prepare_data(task_ids, a.tasks_source, a.workspaces_root)
-    if do_agent:
+    if do_agent and a.agent_env == "upstream-sandbox":
         ensure_standard_volume(metas)
     runs_root = EVAL / "output" / f"{AGENT_NAME}--{a.model}--{a.run_name}"
     gen_root = EVAL / ".generated" / "harbor_parity" / a.run_name
@@ -602,6 +724,12 @@ def execute(a, *, probe=None):
                 if not a.overwrite:
                     die(f"{case} exists; use a new --run-name or --overwrite")
                 shutil.rmtree(case)
+            if a.agent_env == "harbor-image":
+                cfg = run_config(run_name=a.run_name, model=a.model, timeout_sec=a.timeout_sec, agent_auth=a.agent_auth,
+                                 task_id=tid, fs_map_rel=H_GEN_REL / "fs_map.json", eval_root=H_EVAL)
+                rcs[tid] = phase_a_harbor(tid=tid, run_name=a.run_name, cfg=cfg, child_env=agent_env, secret_names=names,
+                                          final_case=case, harbor_dataset=a.harbor_dataset, fs_map_src=EVAL / fs_map_rel)
+                continue
             cfg = run_config(run_name=a.run_name, model=a.model, timeout_sec=a.timeout_sec, agent_auth=a.agent_auth,
                              task_id=tid, fs_map_rel=fs_map_rel)
             kw = probe(tid) if probe else {}
