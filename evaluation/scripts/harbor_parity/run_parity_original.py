@@ -11,7 +11,9 @@ separate verifier container):
 Phase A (agent): upstream's task_container_entry.py -> agent_runner.py in a
   fresh ``workspace-bench-task`` container (upstream's hardened per-task
   Compose service, ``docker compose run --rm``) on the agent image
-  (Dockerfile.harbor-parity, target agent). Agent: agents/harbor_claude_code.py.
+  (Dockerfile.harbor-parity, target agent). Agent: agents/harbor_claude_code.py,
+  working in /app (a per-case copy of the standard workspace) with its logs at
+  /logs/agent, the same paths as on Harbor (see APP).
   eval_while_running is off. The task view, mounts and metadata restore are
   upstream's run_isolated_benchmark.py helpers. The container gets ONLY the
   agent credential (WSB_AGENT_KEY) and, with a parity key, the proxy URL
@@ -76,6 +78,15 @@ PERSONA_SLUG = {"Researcher": "research", "Backend Developer": "backenddeveloper
                 "Operations Manager": "operationsmanager", "Product Manager": "productmanager"}
 C_REPO = Path("/workspace/Workspace-Bench")
 C_EVAL = C_REPO / "evaluation"
+# Work folder and agent logs at Harbor's paths (parity audit 2026-11-21, user OK; parity/audit/AUDIT.md
+# A1-A3). The per-case folder <case>/workdir inside the repo checkout put a 104-character path into the
+# prompt and every tool call, and made Claude Code report a git repository (the empty .git mount) with a
+# gitStatus block; CLAUDE_CONFIG_DIR under <case>/raw changed the memory path in the system prompt. Now
+# the agent works in /app, a per-case copy of the standard workspace made with upstream's own
+# `cp -a --reflink=auto`, in agent_runner's non-parallel mode (work_dir straight from fs_map), and logs
+# to /logs/agent. Upstream's sandbox (read-only root, tmpfs HOME, no capabilities, PID limit) is unchanged.
+APP = "/app"
+AGENT_LOGS_DIR = "/logs/agent"
 BLOCKED = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN",
            "CLAUDE_FORCE_OAUTH", "WSB_AGENT_KEY", "WSB_PROXY_URL", "WSB_JUDGE_TOKEN"]
 # Harbor verifier/environment resources from the adapter's task.toml.
@@ -233,11 +244,11 @@ def run_config(*, run_name, model, timeout_sec, agent_auth, task_id, fs_map_rel)
         "prompt_tail_by_language": {"en": None, "cn": None},
         "timeout_sec": float(timeout_sec),
         "task_target_output_dir": "model_output",
-        # One task per container. task_parallel=true selects agent_runner's
-        # per-case workdir copy (<case>/workdir); with false it would write into
-        # the shared filesys/<role>_workdir_* dir, which the task container
-        # mounts read-only.
-        "task_parallel": True,
+        # One task per container. task_parallel=false: agent_runner works directly
+        # in the fs_map work_dir, which is /app (phase_a mounts a fresh per-case
+        # copy of the standard workspace there). true would make its own copy at
+        # <case>/workdir inside the repo checkout (runs r1-r4 of 2026-11-20/21).
+        "task_parallel": False,
         "task_parallel_workers": 1,
         "task_workdir_cleanup": "failed",
         "task_isolation": "container",
@@ -305,8 +316,12 @@ def ensure_standard_volume(metas):
         print(f"  {persona}: {b[0]} files, {int(b[1]) / 1e9:.2f} GB, same as the image", flush=True)
 
 
-def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, extra_volumes=(), extra_service_env=None):
-    """One task in a fresh upstream task container. Returns the container exit code."""
+def phase_a(*, tid, run_name, cfg, meta, child_env, secret_names, quota, final_case, extra_volumes=(), extra_service_env=None):
+    """One task in a fresh upstream task container. Returns the container exit code.
+
+    The agent's work folder is /app: a fresh volume holding a copy of the persona's standard workspace,
+    made with upstream's _copytree_fast command (cp -a --reflink=auto). Its logs go to /logs/agent,
+    another fresh volume. Both are dropped after the case (results are copied out of <case> first)."""
     runs_root_name = f"{AGENT_NAME}--{cfg['model_name']}--{run_name}"
     gen = EVAL / ".generated" / "harbor_parity" / run_name / tid
     gen.mkdir(parents=True, exist_ok=True)
@@ -322,8 +337,21 @@ def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, e
     hidden_root = EVAL / ".generated" / "agent_task_views" / "_hidden" / token
     empty_root, hidden_output_root = rib._prepare_container_output_mounts(hidden_root=hidden_root, runs_root=stage_runs_root)
     name = f"workspace-bench-task-{rib._safe_name(tid)}-{uuid.uuid4().hex[:8]}"
-    service_env = {"WORKSPACE_BENCH_TASK_CONTAINER_NAME": name, "WORKSPACE_BENCH_TASK_IMAGE_DIGEST": image_id(AGENT_IMAGE)}
+    service_env = {"WORKSPACE_BENCH_TASK_CONTAINER_NAME": name, "WORKSPACE_BENCH_TASK_IMAGE_DIGEST": image_id(AGENT_IMAGE),
+                   "WSB_AGENT_LOGS_DIR": AGENT_LOGS_DIR}  # read by agents/harbor_claude_code.py, not passed to the agent
     service_env.update(extra_service_env or {})
+    work_volume, logs_volume = f"wsb-orig-app-{uuid.uuid4().hex[:12]}", f"wsb-orig-logs-{uuid.uuid4().hex[:12]}"
+    standard = f"/s/{brc.ROLE_DIRS[meta['file_system']]}_standard"
+    for v in (work_volume, logs_volume):
+        run(["docker", "volume", "create", v], capture=True)
+    t0 = time.time()
+    cp_app = run(["docker", "run", "--rm", "--network", "none", "-v", f"{STD_VOLUME}:/s:ro", "-v", f"{work_volume}:/w",
+                  "--entrypoint", "bash", AGENT_IMAGE, "-c", f"cp -a --reflink=auto {standard}/. /w && find /w -type f | wc -l"], capture=True)
+    if cp_app.returncode != 0:
+        for v in (work_volume, logs_volume):
+            run(["docker", "volume", "rm", "-f", v], capture=True)
+        die(f"{tid}: copying {standard} into the /app volume failed: {cp_app.stderr[-300:]}")
+    app_copy = f"/app copy: {cp_app.stdout.strip()} files from {standard} (cp -a --reflink=auto) in {time.time() - t0:.1f}s"
     # The Harbor task image has upstream's office skills at /root/.claude/skills,
     # which Harbor's setup command copies from ~/.claude/skills. This service's
     # HOME is an empty tmpfs (/tmp/home), so put the same skills there first.
@@ -340,11 +368,14 @@ def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, e
         (hidden_output_root, C_EVAL / "output", "ro"),
         (f"volume:{case_volume}", C_EVAL / "output" / runs_root_name, "rw"),
         (f"volume:{STD_VOLUME}", C_EVAL / "filesys", "ro"),
+        (f"volume:{work_volume}", APP, "rw"),
+        (f"volume:{logs_volume}", AGENT_LOGS_DIR, "rw"),
         *extra_volumes,
     ]
     cmd = compose_cmd(["bash", "-c", entry], name=name, service_env=service_env, secret_names=secret_names, volumes=volumes, quota=quota)
     log = gen / "phase_a.log"
     log.unlink(missing_ok=True)
+    log.write_text(app_copy + "\n")
     started = time.time()
     try:
         try:
@@ -358,6 +389,10 @@ def phase_a(*, tid, run_name, cfg, child_env, secret_names, quota, final_case, e
                 print(f"[phase A] {tid}: copying results out of {case_volume} failed: {cp.stderr[-300:]}", flush=True)
             else:
                 run(["docker", "volume", "rm", "-f", case_volume], capture=True)
+            # Outputs and logs are in <case> by now (agent_runner's collection; the wrapper copies
+            # /logs/agent into <case>/raw), so the per-case /app and /logs/agent volumes go.
+            for v in (work_volume, logs_volume):
+                run(["docker", "volume", "rm", "-f", v], capture=True)
     finally:
         rib._restore_evaluation_metadata(runs_root=stage_runs_root, task_id=tid, metadata=evaluation_metadata)
         shutil.rmtree(view_root, ignore_errors=True)
@@ -534,7 +569,13 @@ def execute(a, *, probe=None):
     gen_root = EVAL / ".generated" / "harbor_parity" / a.run_name
     gen_root.mkdir(parents=True, exist_ok=True)
     fs_map_rel = Path(".generated") / "harbor_parity" / a.run_name / "fs_map.json"
-    (EVAL / fs_map_rel).write_text(json.dumps(brc._fs_map(EVAL, AGENT_NAME, a.model), ensure_ascii=False, indent=2) + "\n")
+    fs_map = brc._fs_map(EVAL, AGENT_NAME, a.model)
+    # work_dir: /app for every role (see APP). standard_work_dir: agent_runner's non-parallel mode rolls
+    # work_dir back to it after the case; a path that does not exist makes that a no-op
+    # (filesys_utils.filesys_rollback), since the /app volume is discarded after the case anyway.
+    fs_map["work_dir"] = {role: APP for role in fs_map["work_dir"]}
+    fs_map["standard_work_dir"] = {role: "no-rollback-volume-discarded" for role in fs_map["standard_work_dir"]}
+    (EVAL / fs_map_rel).write_text(json.dumps(fs_map, ensure_ascii=False, indent=2) + "\n")
 
     rcs = {}
     if do_agent:
@@ -564,8 +605,8 @@ def execute(a, *, probe=None):
             cfg = run_config(run_name=a.run_name, model=a.model, timeout_sec=a.timeout_sec, agent_auth=a.agent_auth,
                              task_id=tid, fs_map_rel=fs_map_rel)
             kw = probe(tid) if probe else {}
-            rcs[tid] = phase_a(tid=tid, run_name=a.run_name, cfg=cfg, child_env=agent_env, secret_names=names,
-                               quota=quota, final_case=case, **kw)
+            rcs[tid] = phase_a(tid=tid, run_name=a.run_name, cfg=cfg, meta=metas[tid], child_env=agent_env,
+                               secret_names=names, quota=quota, final_case=case, **kw)
 
     if do_judge:
         judge_env = dict(base_env)

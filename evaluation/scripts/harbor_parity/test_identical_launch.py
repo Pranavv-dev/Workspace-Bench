@@ -216,6 +216,18 @@ def main() -> int:
                       f"[{sc['name']}] run: instruction passed unchanged in CLAUDE_CODE_INSTRUCTION_<uuid>")
         print("   env names:", sorted(norm_env(agent_calls[-1]["effective_env"], map_harbor)))
 
+    # 3b. Logs at Harbor's own /logs/agent (run_parity_original.py sets WSB_AGENT_LOGS_DIR since
+    # 2026-11-21), so commands and env must match with no path mapping at all.
+    for sc in SCENARIOS:
+        _, agent_calls = harbor_calls(sc["harbor_extra_env"])
+        plan = mod.launch_plan(prompt=INSTRUCTION, sandbox_dir=SANDBOX, api_provider=sc["api_provider"], source_env={},
+                               logs_dir="/logs/agent")
+        for hc, step in zip(agent_calls, plan["steps"]):
+            same_cmd = norm(hc["command"]) == norm(mod.EXEC_PREFIX + step["command"])
+            same_env = norm_env(hc["effective_env"], norm) == norm_env(step["harbor_env"], norm)
+            check(same_cmd and same_env,
+                  f"[{sc['name']}] {step['name']}: logs at /logs/agent: command and env identical, no path mapping")
+
     # 4. trace conversion copied verbatim
     names = {"stream_events", "final_text", "to_trace"}
     a, b = function_sources(GRADE_PY, names), function_sources(MODULE, names)

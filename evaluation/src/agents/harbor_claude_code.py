@@ -15,10 +15,12 @@ evaluation/scripts/harbor_parity/test_identical_launch.py drives Harbor's own
 ClaudeCode class with a recording environment and fails on any difference
 between what Harbor would execute and what ``launch_plan()`` below returns.
 
-Paths: Harbor's /logs/agent is ``<sandbox_dir>/raw`` here, so the stream log is
-``<sandbox_dir>/raw/claude-code.txt`` and CLAUDE_CONFIG_DIR is
-``<sandbox_dir>/raw/sessions``. Harbor's cwd /app is upstream's per-case
-``work_dir``.
+Paths: with WSB_AGENT_LOGS_DIR=/logs/agent in the runner's environment (what
+scripts/harbor_parity/run_parity_original.py sets since 2026-11-21), the stream
+log and CLAUDE_CONFIG_DIR are Harbor's own paths, /logs/agent/claude-code.txt
+and /logs/agent/sessions, and both are copied into ``<sandbox_dir>/raw`` after
+the run. Without it, Harbor's /logs/agent is ``<sandbox_dir>/raw``. Harbor's
+cwd /app is upstream's ``work_dir`` (exactly /app since 2026-11-21).
 
 Credentials (api_provider, from the run config):
   - ``apiKey``: the only field that carries a secret. agent_runner removes it
@@ -39,6 +41,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -131,21 +134,26 @@ def base_env(source: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return {k: src[k] for k in BASE_ENV_NAMES if k in src}
 
 
-def launch_plan(*, prompt: str, sandbox_dir: str, api_provider: Dict[str, Json], source_env: Optional[Dict[str, str]] = None) -> Dict[str, Json]:
-    """Everything run() executes, without executing it (the identical-launch test compares this with Harbor)."""
+def launch_plan(*, prompt: str, sandbox_dir: str, api_provider: Dict[str, Json], source_env: Optional[Dict[str, str]] = None,
+                logs_dir: Optional[str] = None) -> Dict[str, Json]:
+    """Everything run() executes, without executing it (the identical-launch test compares this with Harbor).
+
+    logs_dir: Harbor's /logs/agent; None puts it at <sandbox_dir>/raw."""
     raw_dir = os.path.join(os.path.abspath(sandbox_dir), "raw")
-    env = harbor_env(api_provider=api_provider, config_dir=os.path.join(raw_dir, "sessions"))
+    logs = os.path.abspath(logs_dir) if logs_dir else raw_dir
+    env = harbor_env(api_provider=api_provider, config_dir=os.path.join(logs, "sessions"))
     instruction_var = f"claude_code_instruction_{uuid.uuid4().hex}"
     run_env = {**env, instruction_var.upper(): prompt}
     basics = base_env(source_env)
     return {
         "raw_dir": raw_dir,
-        "log_path": os.path.join(raw_dir, "claude-code.txt"),
+        "logs_dir": logs,
+        "log_path": os.path.join(logs, "claude-code.txt"),
         "steps": [
             {"name": "setup", "command": SETUP_COMMAND, "harbor_env": env, "env": {**basics, **env}},
             {
                 "name": "run",
-                "command": run_command(instruction_var=instruction_var, log_path=os.path.join(raw_dir, "claude-code.txt")),
+                "command": run_command(instruction_var=instruction_var, log_path=os.path.join(logs, "claude-code.txt")),
                 "harbor_env": run_env,
                 "env": {**basics, **run_env},
             },
@@ -253,9 +261,11 @@ def run(
 ) -> Dict[str, Json]:
     started = time.time()
     provider = api_provider if isinstance(api_provider, dict) else {}
-    plan = launch_plan(prompt=str(prompt or ""), sandbox_dir=sandbox_dir, api_provider=provider)
+    plan = launch_plan(prompt=str(prompt or ""), sandbox_dir=sandbox_dir, api_provider=provider,
+                       logs_dir=os.environ.get("WSB_AGENT_LOGS_DIR") or None)
     raw_dir = plan["raw_dir"]
     os.makedirs(raw_dir, exist_ok=True)
+    os.makedirs(plan["logs_dir"], exist_ok=True)
     deadline = started + float(timeout_s) if isinstance(timeout_s, (int, float)) and timeout_s > 0 else None
 
     status, error = "ok", None
@@ -272,6 +282,13 @@ def run(
         if code != 0:
             status, error = "error", f"{step['name']} command exited with code {code}"
             break
+
+    if plan["logs_dir"] != raw_dir:  # keep upstream's record complete: Harbor-path logs into raw/
+        if os.path.exists(plan["log_path"]):
+            shutil.copy2(plan["log_path"], os.path.join(raw_dir, "claude-code.txt"))
+        sessions = os.path.join(plan["logs_dir"], "sessions")
+        if os.path.isdir(sessions):
+            shutil.copytree(sessions, os.path.join(raw_dir, "sessions"), symlinks=True, dirs_exist_ok=True)
 
     stream = ""
     if os.path.exists(plan["log_path"]):
