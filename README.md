@@ -350,3 +350,7 @@ The dashboard will be available at `http://localhost:5173` and automatically dis
     <img src="assets/sjtu-logo.png" alt="Shanghai Jiao Tong University" height="90">
   </a>
 </p>
+
+## Harbor parity (this fork)
+
+The `harbor-parity` branch of this fork runs the original side of the parity experiment for the Workspace-Bench Harbor adapter. See [evaluation/scripts/harbor_parity/README.md](evaluation/scripts/harbor_parity/README.md).
