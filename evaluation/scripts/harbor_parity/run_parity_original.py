@@ -61,8 +61,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 EVAL = HERE.parents[1]
 REPO = EVAL.parent
-STUDY = Path.home() / "Studying/oss-contribs/_runs/workspacebench"
-SCANNER = STUDY / "parity" / "scan_secrets.py"
+# Parity working folder (task sources, generated Harbor parity tasks): $WSB_PARITY_HOME, or the folder
+# that holds this repository checkout. See README.md next to this file.
+STUDY = Path(os.environ.get("WSB_PARITY_HOME") or REPO.parent)
+SCANNER = HERE / "scan_secrets.py"
 COMPOSE = EVAL / "docker" / "docker-compose.yaml"
 COMPOSE_PARITY = EVAL / "docker" / "docker-compose.harbor-parity.yaml"
 AGENT_IMAGE = "workspace-bench:harbor-parity"

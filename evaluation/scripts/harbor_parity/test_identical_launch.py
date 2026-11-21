@@ -32,6 +32,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+_ADAPTER_DIR = os.environ.get("WSB_ADAPTER_DIR")  # read before the WSB_* variables are cleared below
+
 # Harbor reads credentials and options from os.environ; start from nothing.
 for _k in list(os.environ):
     if _k.startswith(("ANTHROPIC_", "CLAUDE_", "AWS_", "WSB_")) or _k in {"MAX_THINKING_TOKENS", "DISABLE_PROMPT_CACHING"}:
@@ -43,7 +45,9 @@ from harbor.models.agent.context import AgentContext  # noqa: E402
 EVAL = Path(__file__).resolve().parents[2]
 MODULE = EVAL / "src" / "agents" / "harbor_claude_code.py"
 DOCKERFILE = EVAL / "docker" / "Dockerfile.harbor-parity"
-ADAPTER = Path.home() / "Studying/oss-contribs/harbor-adapters/src/workspacebench/src/workspacebench/task-template"
+# The Harbor adapter's task template, for the grade.py comparison: set WSB_ADAPTER_DIR to a checkout of
+# the Harbor adapters repository (the default is a sibling "harbor-adapters" checkout).
+ADAPTER = Path(_ADAPTER_DIR or EVAL.parents[1] / "harbor-adapters") / "src/workspacebench/src/workspacebench/task-template"
 GRADE_PY = ADAPTER / "tests" / "grade.py"
 ADAPTER_IMAGE = "wsb-task:pm-en"  # the adapter's task image for this persona, if built locally
 
