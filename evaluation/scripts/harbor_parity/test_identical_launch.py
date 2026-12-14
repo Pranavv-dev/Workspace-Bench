@@ -11,8 +11,8 @@ task image before the agent is installed, runs setup() and run(), and compares:
   2. setup and run commands: identical after mapping paths;
   3. the env of both execs (names and values, after applying the trial's
      agent env overlay): identical after mapping paths;
-  4. to_trace / final_text / stream_events: verbatim copies of the adapter's
-     grade.py;
+  4. stream_events and to_trace: verbatim copies of the adapter's grade.py;
+     stream_events and final_text: of its collect_outputs.py;
   5. BASE_ENV_NAMES: the env names a Harbor exec in the adapter's task image
      carries besides its -e list (if that image is available locally).
 Any difference fails. The only mapped differences are listed in PATH_MAP.
@@ -49,6 +49,7 @@ DOCKERFILE = EVAL / "docker" / "Dockerfile.harbor-parity"
 # the Harbor adapters repository (the default is a sibling "harbor-adapters" checkout).
 ADAPTER = Path(_ADAPTER_DIR or EVAL.parents[1] / "harbor-adapters") / "src/workspacebench/src/workspacebench/task-template"
 GRADE_PY = ADAPTER / "tests" / "grade.py"
+COLLECT_PY = ADAPTER / "environment" / "collect_outputs.py"
 ADAPTER_IMAGE = "wsb-task:pm-en"  # the adapter's task image for this persona, if built locally
 
 MODEL = "claude-haiku-4-5"
@@ -233,9 +234,9 @@ def main() -> int:
                   f"[{sc['name']}] {step['name']}: logs at /logs/agent: command and env identical, no path mapping")
 
     # 4. trace conversion copied verbatim
-    names = {"stream_events", "final_text", "to_trace"}
-    a, b = function_sources(GRADE_PY, names), function_sources(MODULE, names)
-    check(set(a) == names and a == b, "to_trace/final_text/stream_events are verbatim copies of the adapter's grade.py")
+    for path, names in ((GRADE_PY, {"stream_events", "to_trace"}), (COLLECT_PY, {"stream_events", "final_text"})):
+        a, b = function_sources(path, names), function_sources(MODULE, names)
+        check(set(a) == names and a == b, f"{'/'.join(sorted(names))} are verbatim copies of the adapter's {path.name}")
 
     # 5. basic env names vs the adapter's task image
     try:

@@ -161,18 +161,23 @@ def launch_plan(*, prompt: str, sandbox_dir: str, api_provider: Dict[str, Json],
     }
 
 
-# --- Copied verbatim from harbor-adapters @ 8e859c8 -------------------------
+# --- Copied verbatim from harbor-adapters @ d6126ac -------------------------
 # src/workspacebench/src/workspacebench/task-template/tests/grade.py
-# (stream_events, final_text, to_trace): the Harbor side builds the judge's
-# executionTrace from the same stream-json log with this exact code.
+# (stream_events, to_trace) and task-template/environment/collect_outputs.py
+# (final_text): the Harbor side builds the judge's executionTrace from the same
+# stream-json log with this exact code.
 
 
 def stream_events(text: str):
+    """The JSON objects in a stream-json log. Other lines (stderr is mixed in,
+    and may hold a bare number, list or string) are skipped."""
     for line in text.splitlines():
         try:
-            yield json.loads(line)
+            e = json.loads(line)
         except ValueError:
             continue
+        if isinstance(e, dict):
+            yield e
 
 
 def final_text(text: str) -> str:
@@ -184,12 +189,26 @@ def final_text(text: str) -> str:
 
 
 def to_trace(text: str, prompt: str) -> list[dict]:
-    """Claude Code stream-json -> upstream executionTrace (the fields the judge's snapshot reads)."""
+    """Claude Code stream-json -> upstream executionTrace (the fields the judge's snapshot reads).
+
+    A tool call's output is stored the way upstream's Claude Code runner stores
+    it (baselines/ClaudeCode.js, applyToolResultMessage): the tool_result
+    block's raw content, a string or a list of content blocks. Upstream's judge
+    snapshot (agent_as_a_judge.py, _build_trace_snapshot) keeps an output only
+    if it is a dict, so this judge, like upstream's, sees each tool call's
+    input but not its output.
+    """
     events = [{"type": "text", "role": "user", "content": prompt, "timestamp": None}]
     pending = {}
     for e in stream_events(text):
+        message = e.get("message")
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(blocks, list):
+            continue
         if e.get("type") == "assistant":
-            for b in (e.get("message") or {}).get("content") or []:
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
                 if b.get("type") == "text":
                     events.append({"type": "text", "role": "assistant", "content": b.get("text", ""), "timestamp": None})
                 elif b.get("type") == "tool_use":
@@ -198,15 +217,16 @@ def to_trace(text: str, prompt: str) -> list[dict]:
                         "input": b.get("input") if isinstance(b.get("input"), dict) else {},
                         "output": {}, "timestamp": None,
                     }
-                    pending[b.get("id")] = ev
+                    if isinstance(b.get("id"), str):
+                        pending[b["id"]] = ev
                     events.append(ev)
         elif e.get("type") == "user":
-            for b in (e.get("message") or {}).get("content") or []:
-                if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in pending:
-                    c = b.get("content")
-                    if isinstance(c, list):
-                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
-                    pending[b["tool_use_id"]]["output"] = {"content": str(c)[:4000], "is_error": bool(b.get("is_error"))}
+            for b in blocks:
+                if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str) \
+                        and b["tool_use_id"] in pending:
+                    ev = pending[b["tool_use_id"]]
+                    ev["output"] = b.get("content")
+                    ev["isError"] = b.get("is_error") is True
     return events
 
 
