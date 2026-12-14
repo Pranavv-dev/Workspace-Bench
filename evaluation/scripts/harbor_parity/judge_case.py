@@ -1,6 +1,6 @@
 """Phase B of the original-side parity run: judge one case in a fresh container.
 
-The counterpart of the Harbor adapter's verifier (harbor-adapters @ 8e859c8,
+The counterpart of the Harbor adapter's verifier (harbor-adapters @ d6126ac,
 src/workspacebench/src/workspacebench/task-template/tests/grade.py). It runs in
 the judge image (Dockerfile.harbor-parity, target ``judge``), whose judge code,
 Claude Agent SDK install and judge config dir sit at the same paths as in the
@@ -15,7 +15,7 @@ Like grade.py it judges a copy of the case at /tmp/wsb-case (so the judge
 prompt's taskId, taskDir and judge-view paths are the same on both sides, and
 the judge's own config file, which holds the API key in parity-key mode, never
 leaves the container), writes judge.yaml the way grade.py writes it, runs
-upstream's agent_as_a_judge.py with --max-retries 3, and treats a judge that
+upstream's agent_as_a_judge.evaluate_task with max_retries 3, and treats a judge that
 produced no verdict as an error instead of a 0.
 
 Differences from grade.py, both from upstream's own pipeline:
@@ -39,6 +39,16 @@ TASK = Path("/tests/task")
 COLLECTED = Path("/logs/wsb_collected")
 VERIFIER = Path("/logs/verifier")
 CASE = Path("/tmp/wsb-case")
+
+# As grade.py (harbor-adapters @ fbb1e37): upstream's evaluate_task on this one
+# case, with the arguments its command line passes. Upstream's pipeline points
+# the command line at a runs root, whose case folders it finds by their
+# metadata.json; pointed at one case, it would take an output named
+# metadata.json for a case of its own.
+JUDGE_RUNNER = (
+    "import sys; sys.path.insert(0, sys.argv[1]); import agent_as_a_judge; "
+    "agent_as_a_judge.evaluate_task(sys.argv[2], eval_yaml_path=sys.argv[3], overwrite=True, max_retries=int(sys.argv[4]))"
+)
 
 
 def write_reward(value: float, details: dict) -> None:
@@ -87,8 +97,7 @@ def main() -> int:
     env = dict(os.environ, WORKSPACE_BENCH_CLAUDE_CONFIG_DIR="/opt/wsb/judge-claude")
     retries = os.environ.get("JUDGE_MAX_RETRIES", "3")
     proc = subprocess.run(
-        [sys.executable, "-u", str(EVAL / "src" / "agent_as_a_judge.py"), "--task-dir", str(CASE),
-         "--eval-yaml", str(CASE / "judge.yaml"), "--max-retries", retries, "--overwrite"],
+        [sys.executable, "-u", "-c", JUDGE_RUNNER, str(EVAL / "src"), str(CASE), str(CASE / "judge.yaml"), retries],
         env=env, capture_output=True, text=True,
     )
     VERIFIER.mkdir(parents=True, exist_ok=True)

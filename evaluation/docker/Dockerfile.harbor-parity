@@ -12,7 +12,7 @@
 
 FROM workspace-bench:local AS judge
 
-# The judge as the adapter's task image has it (harbor-adapters @ 8e859c8,
+# The judge as the adapter's task image has it (harbor-adapters @ d6126ac,
 # task-template/environment/Dockerfile): upstream's evaluation code under
 # /opt/wsb/evaluation (here from this branch: 3fbd0f1 plus the two judge
 # patches), its Claude Agent SDK installed on Linux from upstream's lockfile,
