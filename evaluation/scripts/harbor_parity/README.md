@@ -63,3 +63,21 @@ Failure rule used on both sides: agent timeouts and crashes are scored; API or i
 
 `--agent-env harbor-image` is a diagnostic mode, not used for the reported runs: it runs phase A inside the Harbor
 task image itself, started and installed the way a Harbor trial does it.
+
+## Judging a run again
+
+The counted runs were judged a second time on 2026-12-15, after `48e2866` changed the trace to store each tool's
+output as upstream's Claude Code runner does (upstream's judge then leaves the outputs out of its snapshot, as it does
+upstream). The agents were not run again. For each half of each run:
+
+```bash
+python3 -I evaluation/scripts/harbor_parity/retrace_run.py --from par-f1-o1 --to rj-f1-o1
+cd evaluation
+uv run --script scripts/harbor_parity/run_parity_original.py --task en-003 --task en-013 ... \
+    --run-name rj-f1-o1 --phase judge --judge subscription --judge-token-file <token file>
+```
+
+`retrace_run.py` copies the run without its verdicts and rebuilds each case's trace from its own Claude Code log. The
+Harbor side's counterpart is `harbor jobs regrade` of each Harbor run with the regenerated tasks. A judge attempt that
+hits the subscription's usage limit writes no verdict; running the same `--phase judge` command after the reset judges
+those cases again and keeps the failed attempt as `verifier.prevN`.
